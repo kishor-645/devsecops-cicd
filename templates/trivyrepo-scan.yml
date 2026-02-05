@@ -1,0 +1,53 @@
+# trivy-repo.yml
+parameters:
+- name: runTrivyRepo
+  type: boolean
+  default: true
+- name: buildTag
+  type: string
+  default: '$(Build.BuildId)'
+- name: reportRoot
+  type: string
+  default: '/var/security-reports'
+- name: trivyImage
+  type: string
+  default: 'aquasec/trivy:0.63.0'
+
+stages:
+- ${{ if eq(parameters.runTrivyRepo, true) }}:
+  - stage: TrivyRepoScan
+    displayName: 'Trivy Repository Scan'
+    dependsOn: []
+    jobs:
+    - job: Run_Trivy_Repo
+      steps:
+      - checkout: self
+
+      - script: |
+          # Ensure report directory exists and set permissions
+          sudo mkdir -p ${{ parameters.reportRoot }}/${{ parameters.buildTag }}/trivy
+        displayName: 'Prepare Report Directory'
+      - script: |
+          echo "Running Trivy scan..."
+          docker run --rm \
+            -v $(System.DefaultWorkingDirectory):/repo \
+            -v ${{ parameters.reportRoot }}/${{ parameters.buildTag }}/trivy:/reports \
+            --entrypoint sh \
+            ${{ parameters.trivyImage }} -c "
+              apk add --no-cache python3 py3-pip > /dev/null && \
+              trivy fs /repo \
+                --scanners vuln,misconfig,secret \
+                --skip-files '**/stimulsoft.reports.js' \
+                --format json \
+                --output /reports/trivy-repo-report-${{ parameters.buildTag }}.json \
+                --severity HIGH,CRITICAL \
+                --exit-code 1"
+        displayName: 'Run Trivy FS Scan'
+        continueOnError: false  # ensures pipeline fails if exit code is non-zero
+      - task: PublishBuildArtifacts@1
+        inputs:
+          pathToPublish: '${{ parameters.reportRoot }}/${{ parameters.buildTag }}/trivy/trivy-repo-report-${{ parameters.buildTag }}.json'
+          artifactName: SecurityReports
+        displayName: 'Publish Trivy Report'
+        condition: always()
+        continueOnError: false

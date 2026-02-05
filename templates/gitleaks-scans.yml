@@ -1,0 +1,49 @@
+# gitleaks-security-scans.yml
+parameters:
+- name: runGitleaks
+  type: boolean
+  default: true
+- name: buildTag
+  type: string
+  default: '$(Build.BuildId)'
+- name: reportRoot
+  type: string
+  default: '/var/security-reports'
+- name: gitleaksImage
+  type: string
+  default: 'zricethezav/gitleaks:latest'
+
+stages:
+- ${{ if eq(parameters.runGitleaks, true) }}:
+  - stage: SecretScan
+    displayName: 'Gitleaks Security Scans'
+    dependsOn: []  # Runs immediately
+    jobs:
+    - job: GitLeaks
+      displayName: 'GitLeaks Scan'
+      steps:
+      - checkout: self
+
+      - script: |
+          mkdir -p ${{ parameters.reportRoot }}/${{ parameters.buildTag }}/gitleaks
+          docker run --rm \
+            -v "$(System.DefaultWorkingDirectory):/repo" \
+            -v "${{ parameters.reportRoot }}/${{ parameters.buildTag }}/gitleaks:/reports" \
+            -w /repo \
+            ${{ parameters.gitleaksImage }} detect \
+            --source=. --no-git \
+            --report-format=json \
+            --report-path=/reports/gitleaks-report.json \
+            --exit-code 1
+#          echo "========== Gitleaks Report =========="
+#          cat /var/security-reports/gitleaks/gitleaks-report.json || echo "No report found."
+        displayName: 'Run Gitleaks Scan'
+        continueOnError: false
+
+      - task: PublishBuildArtifacts@1
+        inputs:
+          pathToPublish: '${{ parameters.reportRoot }}/${{ parameters.buildTag }}/gitleaks/gitleaks-report.json'
+          artifactName: SecurityReports
+        displayName: 'Publish Gitleaks Report'
+        condition: always()
+        continueOnError: false

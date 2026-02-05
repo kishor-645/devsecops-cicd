@@ -1,0 +1,130 @@
+trigger:
+  tags:
+    include:
+    - '*'
+
+variables:
+- group: pipeline-secrets
+- name: dockerRegistryServiceConnection
+  value: '<DOCKER_SERVICE_CONNECTION>'
+- name: containerRegistry
+  value: '<ACR_LOGIN_SERVER>'
+- name: imageRepository
+  value: '<IMAGE_REPOSITORY_NAME>'
+- name: dockerfilePath
+  value: '$(Build.SourcesDirectory)/Dockerfile'
+- name: buildTag
+  value: $[replace(variables['Build.SourceBranch'], 'refs/tags/', '')]
+- name: reportRoot
+  value: '/var/security-reports'
+- name: sonarProjectKey
+  value: '<SONAR_PROJECT_KEY>'
+- name: sonarScannerPath
+  value: '<PATH_TO_SONAR_SCANNER_BIN>'
+- name: azureSubscription
+  value: '<AZURE_SERVICE_CONNECTION_NAME>'
+- name: storageContainerName
+  value: 'security-report'
+- name: smtpHost
+  value: 'smtp.gmail.com'
+- name: smtpPort
+  value: '465'
+- name: smtpUser
+  value: '<SMTP_USERNAME>'
+- name: emailFrom
+  value: 'devops@example.com'
+- name: emailTo
+  value: 'security@example.com'
+- name: allowedCves
+  value: ''
+- name: trivyTmpDir
+  value: '/mnt/trivy-temp'
+
+pool:
+  name: dev-searateserp-agent
+
+stages:
+- template: ./templates/gitleaks-scans.yml 
+  parameters:
+    runGitleaks: true
+    buildTag: $(buildTag)
+    reportRoot: $(reportRoot)
+- template: ./templates/sonarqube-scan.yml
+  parameters:
+    runSonarQube: true
+    buildTag: $(buildTag)
+    reportRoot: $(reportRoot)
+    sonarProjectKey: $(sonarProjectKey)
+    sonarScannerPath: $(sonarScannerPath)
+
+- template: ./templates/trivyrepo-scan.yml
+  parameters:
+    runTrivyRepo: true
+    buildTag: $(buildTag)
+    reportRoot: $(reportRoot)
+
+# Build Stage
+- stage: Build
+  displayName: 'Build Image'
+  dependsOn: []
+  jobs:
+  - job: Build
+    steps:
+    - checkout: self  # Needed if Dockerfile is in repo
+    - task: Docker@2
+      inputs:
+        command: 'build'
+        repository: $(imageRepository)
+        dockerfile: $(dockerfilePath)
+        containerRegistry: $(dockerRegistryServiceConnection)
+        tags: |
+          $(buildTag)
+- template: ./templates/trivyimage-scan.yml
+  parameters:
+    runTrivyImage: true
+    containerRegistry: $(containerRegistry)
+    imageRepository: $(imageRepository)
+    buildTag: $(buildTag)
+    reportRoot: $(reportRoot)
+    trivyTmpDir: $(trivyTmpDir)
+
+- template: ./templates/upload-to-blob.yml
+  parameters:
+    runBlobUpload: true
+    buildTag: $(buildTag)
+    reportRoot: $(reportRoot)
+    azureSubscription: $(azureSubscription)
+    storageContainerName: $(storageContainerName)
+
+- template: ./templates/combined-reports.yml
+  parameters:
+    runSecurityEmail: true
+    buildTag: $(buildTag)
+    reportRoot: $(reportRoot)
+    smtpPassword: $(SMTP_PASSWORD)
+    smtpHost: $(smtpHost)
+    smtpPort: $(smtpPort)
+    smtpUser: $(smtpUser)
+    emailFrom: $(emailFrom)
+    emailTo: $(emailTo)
+    allowedCves: $(allowedCves)
+
+- stage: Push
+  displayName: Push 
+  condition: always()
+#  condition: and(succeeded('SecretScan'), succeeded('SonarQube_Analysis'), succeeded('TrivyRepoScan'), succeeded('SendSecurityEmail'), failed('TrivyImageScan'))
+#  condition: failed('SendSecurityEmail')
+  jobs:
+    - job: Push
+      displayName: Push Image
+      steps:
+        - task: Docker@2
+          displayName: Push Docker Image
+          inputs:
+            command: 'push'
+            repository: $(imageRepository)
+            dockerfile: $(dockerfilePath)
+            containerRegistry: $(dockerRegistryServiceConnection)
+            tags: |
+              $(buildTag)
+

@@ -1,0 +1,103 @@
+# templates/trivy-image-scan.yml
+
+parameters:
+- name: runTrivyImage
+  type: boolean
+  default: true
+- name: containerRegistry
+  type: string
+  default: ''
+- name: imageRepository
+  type: string
+  default: ''
+- name: buildTag
+  type: string
+  default: '$(Build.BuildId)'
+- name: reportRoot
+  type: string
+  default: '/var/security-reports'
+- name: trivyTmpDir
+  type: string
+  default: '/mnt/trivy-temp'
+
+stages:
+- ${{ if eq(parameters.runTrivyImage, true) }}:
+  - stage: TrivyImageScan
+    displayName: 'Trivy Image Vulnerability Scan'
+    dependsOn: 
+       - Build
+    jobs:
+    - job: TrivyScanJob
+      displayName: 'Run Trivy Image Scan'
+      steps:
+      - checkout: self
+
+      - script: |
+          if ! command -v trivy &> /dev/null; then
+            echo "##vso[task.logissue type=error]Trivy not installed!"
+            exit 1
+          fi
+          trivy --version
+        displayName: 'Verify Trivy Installed'
+
+      - script: |
+          python3 -m pip install --upgrade pip
+          pip3 install pandas openpyxl || {
+            echo "##vso[task.logissue type=error]Python dependency install failed";
+            exit 1
+          }
+        displayName: 'Install Python Dependencies'
+
+      - script: |
+          sudo mkdir -p ${{ parameters.reportRoot }}/${{ parameters.buildTag }}/trivy
+          sudo mkdir -p ${{ parameters.trivyTmpDir }}
+          sudo chown $(whoami):$(whoami) ${{ parameters.trivyTmpDir }} ${{ parameters.reportRoot }}/${{ parameters.buildTag }}/trivy
+          export TMPDIR=${{ parameters.trivyTmpDir }}
+        displayName: 'Configure Workspace'
+
+      - script: |
+          echo "Running Trivy image scan on: ${{ parameters.containerRegistry }}/${{ parameters.imageRepository }}:${{ parameters.buildTag }}"
+          trivy image \
+            --format json \
+            --timeout 25m \
+            --output ${{ parameters.reportRoot }}/${{ parameters.buildTag }}/trivy/trivy-image-report-${{ parameters.buildTag }}.json \
+            --skip-files "opt/bitnami/odoo/addons/base_document_reports_spreadsheet/static/src/libs/stimulsoft/stimulsoft.reports.js" \
+            --severity CRITICAL,HIGH \
+            ${{ parameters.containerRegistry }}/${{ parameters.imageRepository }}:${{ parameters.buildTag }} \
+            --exit-code 1
+        displayName: 'Run Trivy Image Scan'
+        continueOnError: false
+      - script: |
+          # Count and display critical vulnerabilities
+          CRITICALS=$(jq '[.Results[0].Vulnerabilities[] | select(.Severity == "CRITICAL")] | length' ${{ parameters.reportRoot }}/${{ parameters.buildTag }}/trivy/trivy-image-report-${{ parameters.buildTag }}.json)
+          HIGHS=$(jq '[.Results[0].Vulnerabilities[] | select(.Severity == "HIGH")] | length' ${{ parameters.reportRoot }}/${{ parameters.buildTag }}/trivy/trivy-image-report-${{ parameters.buildTag }}.json)
+          echo "##[section]Vulnerability Summary"
+          echo "CRITICAL: $CRITICALS"
+          echo "HIGH: $HIGHS"
+        displayName: 'Print CRITICAL/HIGH vulnerability count'
+        condition: always()
+        continueOnError: false
+      - script: |
+          python3 -c "
+          import pandas as pd, json
+          try:
+              with open('${{ parameters.reportRoot }}/${{ parameters.buildTag }}/trivy/trivy-image-report-${{ parameters.buildTag }}.json') as f:
+                  data = json.load(f)
+              if data['Results']:
+                  pd.json_normalize(data['Results'][0]['Vulnerabilities'])\
+                    .to_excel('${{ parameters.reportRoot }}/${{ parameters.buildTag }}/trivy/trivy-image-report-${{ parameters.buildTag }}.xlsx', index=False)
+          except Exception as e:
+              print(f'##vso[task.logissue type=error]{str(e)}')
+              raise
+          "
+        displayName: 'Convert Trivy Report to Excel'
+        condition: always()
+        continueOnError: false
+
+      - task: PublishBuildArtifacts@1
+        inputs:
+          pathToPublish: '${{ parameters.reportRoot }}/${{ parameters.buildTag }}/trivy/trivy-image-report-${{ parameters.buildTag }}.xlsx'
+          artifactName: 'SecurityReports'
+        displayName: 'Publish Trivy Image Scan Reports'
+        condition: always()
+        continueOnError: false

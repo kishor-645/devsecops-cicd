@@ -1,0 +1,126 @@
+# send-security-alert.yml
+
+parameters:
+  - name: buildTag
+    type: string
+  - name: smtpPassword
+    type: string
+  - name: smtpHost
+    type: string
+    default: 'smtp.gmail.com'
+  - name: smtpPort
+    type: string
+    default: '465'
+  - name: smtpUser
+    type: string
+  - name: emailFrom
+    type: string
+  - name: emailTo
+    type: string
+  - name: allowedCves
+    type: string
+    default: ''
+  - name: reportRoot
+    type: string
+    default: '/var/security-reports'
+  - name: runSecurityEmail
+    type: boolean
+    default: true
+
+stages:
+- ${{ if eq(parameters.runSecurityEmail, true) }}:
+  - stage: SendSecurityEmail
+    displayName: 'Send Security Alert Email'
+    condition: always()
+    dependsOn:
+       - UploadToBlob
+
+    jobs:
+    - job: EmailSecurityJob
+      displayName: 'Email Security Reports'
+      steps:
+        - script: |
+            echo "Preparing combined security email for tag: ${{ parameters.buildTag }}"
+
+            REPORT_DIR=${{ parameters.reportRoot }}/${{ parameters.buildTag }}
+            cd "$REPORT_DIR/trivy"
+
+            ALLOWED_CVES_JSON=$(echo "${{ parameters.allowedCves }}" | jq -R 'split(",") | map(select(length>0))')
+
+            CRITICAL_COUNT=$(jq --argjson allowed "$ALLOWED_CVES_JSON" \
+            '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL" and (.VulnerabilityID as $id | $allowed | index($id) == null))] | length' \
+            "trivy-image-report-${{ parameters.buildTag }}.json" || echo 0)
+
+            echo "NEW Critical CVEs (not in allowlist): $CRITICAL_COUNT"
+
+            if [ "$CRITICAL_COUNT" -gt 0 ]; then
+              jq --argjson allowed "$ALLOWED_CVES_JSON" \
+              '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL" and (.VulnerabilityID as $id | $allowed | index($id) == null)) | {
+                  ID: .VulnerabilityID,
+                  PkgID: .PkgID,
+                  PkgName: .PkgName,
+                  Title: .Title,
+                  InstalledVersion: .InstalledVersion,
+                  FixedVersion: .FixedVersion,
+                  Description: .Description,
+                  CVSS: .CVSS,
+                  References: .References,
+                  Severity: .Severity,
+                  PublishedDate: .PublishedDate,
+                  LastModifiedDate: .LastModifiedDate
+              }]' "trivy-image-report-${{ parameters.buildTag }}.json" > $REPORT_DIR/trivy/critical-vulns.json
+
+              echo "Building unified email with attachments..."
+
+              echo "From: ${{ parameters.emailFrom }}" > email.txt
+              echo "To: ${{ parameters.emailTo }}" >> email.txt
+              echo "Subject: Combined Security Reports - Build ${{ parameters.buildTag }}" >> email.txt
+              echo "Content-Type: multipart/mixed; boundary=boundary" >> email.txt
+              echo "" >> email.txt
+
+              echo "--boundary" >> email.txt
+              echo "Content-Type: text/plain" >> email.txt
+              echo "" >> email.txt
+              echo "Hi Team," >> email.txt
+              echo "" >> email.txt
+              echo "Please find attached the consolidated security reports:" >> email.txt
+              echo "- Gitleaks" >> email.txt
+              echo "- SonarQube" >> email.txt
+              echo "- Trivy (Filtered Critical CVEs: $CRITICAL_COUNT)" >> email.txt
+              echo "" >> email.txt
+              echo "Regards," >> email.txt
+              echo "Security Automation" >> email.txt
+
+              find "$REPORT_DIR" -type f | while read -r file; do
+                fname=$(basename "$file")
+                echo "--boundary" >> email.txt
+                echo "Content-Type: application/octet-stream; name=$fname" >> email.txt
+                echo "Content-Disposition: attachment; filename=$fname" >> email.txt
+                echo "" >> email.txt
+                cat "$file" >> email.txt
+              done
+
+              echo "--boundary--" >> email.txt
+
+              RECIPIENT_ARGS=""
+              IFS=',' read -r -a RECIPIENTS <<< "${{ parameters.emailTo }}"
+              for r in "${RECIPIENTS[@]}"; do
+                r_trim=$(echo "$r" | xargs)
+                if [ -n "$r_trim" ]; then
+                  RECIPIENT_ARGS="$RECIPIENT_ARGS --mail-rcpt $r_trim"
+                fi
+              done
+
+              curl -s --ssl-reqd \
+                --url "smtps://${{ parameters.smtpHost }}:${{ parameters.smtpPort }}" \
+                --user "${{ parameters.smtpUser }}:${{ parameters.smtpPassword }}" \
+                --mail-from "${{ parameters.emailFrom }}" \
+                $RECIPIENT_ARGS \
+                --upload-file email.txt
+
+              echo "##vso[task.logissue type=error]$CRITICAL_COUNT NEW critical vulnerabilities found (exceeding allowlist)"
+              exit 1
+            else
+              echo "No NEW critical vulnerabilities found (allowed CVEs: $ALLOWED_CVES_JSON)"
+            fi
+          displayName: 'Run Security Alert Email Logic'

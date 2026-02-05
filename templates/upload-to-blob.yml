@@ -1,0 +1,62 @@
+# templates/upload-to-blob.yml
+
+parameters:
+  - name: runBlobUpload
+    type: boolean
+    default: true
+  - name: buildTag
+    type: string
+  - name: azureSubscription
+    type: string
+    default: ''
+  - name: reportRoot
+    type: string
+    default: '/var/security-reports'
+  - name: storageContainerName
+    type: string
+    default: 'security-report'
+
+stages:
+- ${{ if eq(parameters.runBlobUpload, true) }}:
+  - stage: UploadToBlob
+    displayName: 'Upload to Azure Blob Storage'
+    condition: always()
+    dependsOn: 
+        - SecretScan
+        - TrivyImageScan
+        - SonarQube_Analysis
+        - TrivyRepoScan
+    jobs:
+    - job: UploadToBlobJob
+      displayName: 'Upload Scan Report to Blob Storage'
+      steps:
+      - task: AzureCLI@2
+        displayName: 'Create Blob Container and Upload Scan Report'
+        inputs:
+          azureSubscription: ${{ parameters.azureSubscription }}
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: |
+            set -e
+            cd ${{ parameters.reportRoot }}
+
+            TARNAME="${{ parameters.buildTag }}"
+            BLOB_NAME="${{ parameters.buildTag }}.tar"
+
+            echo "Archiving scan reports for: ${{ parameters.buildTag }}"
+            tar -cvf "${{ parameters.buildTag }}.tar" "${{ parameters.buildTag }}"
+            
+            echo "Blob File: $BLOB_NAME"
+            
+            # Create container if it doesn't exist
+            az storage container create \
+              --name "${{ parameters.storageContainerName }}" \
+              --connection-string "$(AZURE_STORAGE_CONNECTION_STRING)"
+
+            # Upload tar to blob
+            az storage blob upload \
+              --overwrite \
+              --container-name "${{ parameters.storageContainerName }}" \
+              --file "${{ parameters.buildTag }}.tar" \
+              --name "$BLOB_NAME" \
+              --connection-string "$(AZURE_STORAGE_CONNECTION_STRING)"

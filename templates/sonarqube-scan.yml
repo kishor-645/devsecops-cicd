@@ -1,0 +1,82 @@
+# sonarqube-scans.yml
+parameters:
+- name: sonarProjectKey
+  type: string
+  default: ''
+- name: runSonarQube
+  type: boolean
+  default: true
+- name: buildTag
+  type: string
+  default: '$(Build.BuildId)'
+- name: reportRoot
+  type: string
+  default: '/var/security-reports'
+- name: sonarScannerPath
+  type: string
+  default: ''
+
+stages:
+- ${{ if eq(parameters.runSonarQube, true) }}:
+  - stage: SonarQube_Analysis
+    displayName: 'SonarQube Scan'
+    dependsOn: []  # Runs in parallel
+    jobs:
+    - job: Run_SonarScanner
+      steps:
+      - checkout: self
+      - script: |
+          mkdir -p ${{ parameters.reportRoot }}/${{ parameters.buildTag }}/sonarqube
+          echo "Using build tag: ${{ parameters.buildTag }}"
+        displayName: 'Prepare Report Directory'
+      
+      - script: |
+          if [ -z "$(SONARQUBE_TOKEN)" ] || [ -z "$(SONARQUBE_URL)" ]; then
+            echo "##vso[task.logissue type=error]SONARQUBE_TOKEN or SONARQUBE_URL is empty!"
+            exit 1
+          fi
+        displayName: 'Validate Config'
+
+      - script: |
+          if [ -n "${{ parameters.sonarScannerPath }}" ]; then
+            export PATH="$PATH:${{ parameters.sonarScannerPath }}"
+          fi
+          sonar-scanner \
+            -Dsonar.token="$(SONARQUBE_TOKEN)" \
+            -Dsonar.host.url="$(SONARQUBE_URL)" \
+            -Dsonar.projectKey=${{ parameters.sonarProjectKey }}
+
+        displayName: 'Run Analysis'
+        continueOnError: false
+
+  - stage: SonarQube_Report
+    displayName: 'SonarQube Report'
+    dependsOn: SonarQube_Analysis
+    condition: always()
+    jobs:
+    - job: Download_Report
+      steps:
+      - script: |
+          echo "Downloading SonarQube report..."
+          RESPONSE=$(curl -s -w "\nHTTP_STATUS:%{http_code}" -u $(SONARQUBE_TOKEN): \
+            "$(SONARQUBE_URL)/api/issues/search?componentKeys=${{ parameters.sonarProjectKey }}")
+          
+          HTTP_STATUS=$(echo "$RESPONSE" | grep "HTTP_STATUS:" | cut -d':' -f2)
+          API_RESPONSE=$(echo "$RESPONSE" | sed '/HTTP_STATUS:/d')
+
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "{ \"error\": \"API failed with HTTP $HTTP_STATUS\", \"details\": \"$API_RESPONSE\" }" > ${{ parameters.reportRoot }}/${{ parameters.buildTag }}/sonarqube/sonarqube-report-${{ parameters.buildTag }}.json
+            echo "##vso[task.logissue type=error]API failed (Status: $HTTP_STATUS)"
+            exit 1
+          else
+            echo "$API_RESPONSE" | jq . > ${{ parameters.reportRoot }}/${{ parameters.buildTag }}/sonarqube/sonarqube-report-${{ parameters.buildTag }}.json
+          fi
+        displayName: 'Fetch Report'
+        continueOnError: false
+
+      - task: PublishBuildArtifacts@1
+        inputs:
+          pathToPublish: '${{ parameters.reportRoot }}/${{ parameters.buildTag }}/sonarqube/sonarqube-report-${{ parameters.buildTag }}.json'
+          artifactName: SecurityReports
+        displayName: 'Publish Report'
+        continueOnError: false
